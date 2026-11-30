@@ -57,6 +57,7 @@ class MainActivity : Activity() {
     private lateinit var rawBtn: Button
     private var forceRaw = false
     private var lastRaw = 0L
+    private var hidInfo = ""
     private lateinit var devs: TextView
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
@@ -95,6 +96,12 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(usbReceiver, f, RECEIVER_NOT_EXPORTED)
         else registerReceiver(usbReceiver, f)
         scanUsb()
+        // Old guessed USB bindings are obsolete now that the HID descriptor is read: drop them once.
+        val st = getSharedPreferences("settings", MODE_PRIVATE)
+        if (!st.getBoolean("hid_v2", false)) {
+            prefs.all.keys.filter { it.startsWith("u:") }.forEach { prefs.edit().remove(it).apply() }
+            st.edit().putBoolean("hid_v2", true).apply()
+        }
         prefs.all.forEach { (k, v) -> loadSound(k, v as String) }
         refreshList()
     }
@@ -123,7 +130,14 @@ class MainActivity : Activity() {
                 status.text = "Desconecte e reconecte o volante para voltar ao modo normal."
             }
         }
-        root.addView(status); root.addView(row); root.addView(rawBtn); root.addView(raw); root.addView(devs)
+        root.addView(status); root.addView(row); root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(rawBtn, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(button("Recalibrar") {
+                readers.values.forEach { it.resetBaseline() }
+                status.text = "Recalibrado: a posição atual do volante e pedais é o repouso."
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+        }); root.addView(raw); root.addView(devs)
         root.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
         setLearning(false)
@@ -197,6 +211,11 @@ class MainActivity : Activity() {
         val p = b.split(":")
         return when (p[0]) {
             "k" -> KeyEvent.keyCodeToString(p[1].toInt()).removePrefix("KEYCODE_")
+            "h" -> when {
+                p[3].startsWith("b") -> "Botão ${p[3].drop(1)}"
+                p[3] == "hat" -> "Direcional " + when (p[4]) { "U" -> "cima"; "R" -> "direita"; "D" -> "baixo"; else -> "esquerda" }
+                else -> "Eixo ${UsbHidReader.axisName(p[3].drop(1).toInt())} ${if (p[4] == "+") "+" else "−"}"
+            }
             "u" -> if (p[4].startsWith("b")) "USB botão ${p[3]}.${p[4].drop(1)}" else "USB eixo ${p[3]} ${p[4]}"
             "a" -> MotionEvent.axisToString(p[1].toInt()).removePrefix("AXIS_") + " " + p[2]
             else -> b
@@ -332,7 +351,7 @@ class MainActivity : Activity() {
     override fun onResume() { super.onResume(); scanUsb() }
 
     private fun scanUsb() {
-        devs.text = deviceSummary()
+        devs.text = deviceSummary() + hidInfo
         for (d in usb.deviceList.values) {
             if (readers.containsKey(d.deviceName)) continue
             if (UsbHidReader.findInterruptIn(d) == null) continue
@@ -351,7 +370,8 @@ class MainActivity : Activity() {
                 onRaw = { s ->
                     val now = System.currentTimeMillis()
                     if (now - lastRaw > 150) { lastRaw = now; runOnUiThread { raw.text = "USB: $s" } }
-                })
+                },
+                onInfo = { s -> runOnUiThread { hidInfo = "\n" + s; devs.text = deviceSummary() + hidInfo } })
             if (r.start()) {
                 readers[d.deviceName] = r
                 status.text = "Volante USB conectado: ${d.productName ?: d.deviceName}. Deixe o volante centralizado e os pedais soltos."
