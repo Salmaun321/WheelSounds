@@ -1,6 +1,7 @@
 package com.wheelsounds
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -64,7 +65,15 @@ class MainActivity : Activity() {
 
     private lateinit var status: TextView
     private lateinit var learnBtn: Button
-    private lateinit var list: TextView
+    private lateinit var list: LinearLayout
+
+    /** Built-in starter library: file name in res/raw -> display name. */
+    private val library = listOf(
+        "buzina" to "Buzina", "buzina_dupla" to "Buzina dupla", "partida" to "Partida do motor",
+        "aceleracao" to "Aceleração", "troca_de_marcha" to "Troca de marcha", "derrapagem" to "Derrapagem",
+        "freada" to "Freada", "turbo" to "Turbo (válvula)", "batida" to "Batida", "sirene" to "Sirene",
+        "seta" to "Seta (pisca)",
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,7 +91,7 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(usbReceiver, f, RECEIVER_NOT_EXPORTED)
         else registerReceiver(usbReceiver, f)
         scanUsb()
-        prefs.all.forEach { (k, v) -> loadSound(k, Uri.parse(v as String)) }
+        prefs.all.forEach { (k, v) -> loadSound(k, v as String) }
         refreshList()
     }
 
@@ -92,12 +101,15 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 32, 32, 32) }
         status = TextView(this).apply { textSize = 22f; gravity = Gravity.CENTER; setPadding(0, 24, 0, 24) }
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        learnBtn = button("Learn") { setLearning(!learning) }
+        learnBtn = button("Aprender") { setLearning(!learning) }
         row.addView(learnBtn, LinearLayout.LayoutParams(0, -2, 1f))
-        row.addView(button("Stop all") { stopAll() }, LinearLayout.LayoutParams(0, -2, 1f))
-        row.addView(button("Clear all") { clearAll() }, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(button("Parar sons") { stopAll() }, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(button("Apagar tudo") {
+            AlertDialog.Builder(this).setMessage("Apagar todos os comandos memorizados?")
+                .setPositiveButton("Apagar") { _, _ -> clearAll() }.setNegativeButton("Cancelar", null).show()
+        }, LinearLayout.LayoutParams(0, -2, 1f))
         raw = TextView(this).apply { textSize = 12f; typeface = android.graphics.Typeface.MONOSPACE }
-        list = TextView(this).apply { textSize = 15f; setPadding(0, 24, 0, 0) }
+        list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 24, 0, 0) }
         root.addView(status); root.addView(row); root.addView(raw)
         root.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
@@ -113,23 +125,66 @@ class MainActivity : Activity() {
     private fun setLearning(on: Boolean) {
         learning = on
         pendingBinding = null
-        learnBtn.text = if (on) "Learning: ON" else "Learn"
-        status.text = if (on) "Press a button or move the wheel/pedal you want to assign"
-                      else "Play mode — press any button, turn the wheel or press a pedal"
+        learnBtn.text = if (on) "Aprendendo: LIGADO" else "Aprender"
+        status.text = if (on) "Aperte um botão, gire o volante ou pise no pedal que quer configurar"
+                      else "Modo de jogo — aperte botões, gire o volante ou pise nos pedais"
     }
 
     private fun refreshList() {
-        val sb = StringBuilder("Assigned sounds:\n")
-        if (prefs.all.isEmpty()) sb.append("(none yet — unassigned inputs play a beep)\n")
-        prefs.all.toSortedMap().forEach { (k, v) -> sb.append("• ${label(k)}  →  ${fileName(Uri.parse(v as String))}\n") }
-        list.text = sb
+        list.removeAllViews()
+        list.addView(TextView(this).apply {
+            textSize = 18f; setPadding(0, 0, 0, 12)
+            text = if (prefs.all.isEmpty()) "Nenhum comando memorizado ainda.\nToque em Aprender para começar. Comandos sem som tocam um bipe."
+                   else "Comandos memorizados (${prefs.all.size}):"
+        })
+        prefs.all.toSortedMap().forEach { (b, v) ->
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            row.addView(TextView(this).apply { textSize = 16f; text = "${label(b)}  →  ${soundName(v as String)}" },
+                LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(button("▶") { soundIds[b]?.let { id -> streams.add(pool.play(id, 1f, 1f, 1, 0, 1f)) } })
+            row.addView(button("Trocar") { pendingBinding = b; chooseSound(b) })
+            row.addView(button("✕") {
+                prefs.edit().remove(b).apply(); soundIds.remove(b)?.let { pool.unload(it) }; refreshList()
+            })
+            list.addView(row)
+        }
+    }
+
+    private fun soundName(v: String): String =
+        if (v.startsWith("res:")) library.firstOrNull { it.first == v.removePrefix("res:") }?.second ?: v
+        else fileName(Uri.parse(v))
+
+    /** Ask which sound to use: one from the built-in library or a file from the phone. */
+    private fun chooseSound(b: String) {
+        status.text = "Escolha um som para ${label(b)}"
+        val items = library.map { it.second } + "📁 Escolher arquivo do celular…"
+        AlertDialog.Builder(this).setTitle("Som para ${label(b)}")
+            .setItems(items.toTypedArray()) { _, i ->
+                if (i < library.size) saveBinding(b, "res:" + library[i].first)
+                else startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE); type = "audio/*"
+                }, 1)
+            }
+            .setOnCancelListener { pendingBinding = null; status.text = "Cancelado." }
+            .show()
+    }
+
+    private fun saveBinding(b: String, value: String) {
+        prefs.edit().putString(b, value).apply()
+        loadSound(b, value)
+        refreshList()
+        pendingBinding = null
+        readers.values.forEach { it.resetBaseline() }
+        baseline.clear()
+        status.text = if (learning) "Salvo: ${label(b)} → ${soundName(value)}. Configure outro ou toque em Aprendendo para terminar."
+                      else "Salvo: ${label(b)} → ${soundName(value)}"
     }
 
     private fun label(b: String): String {
         val p = b.split(":")
         return when (p[0]) {
             "k" -> KeyEvent.keyCodeToString(p[1].toInt()).removePrefix("KEYCODE_")
-            "u" -> "USB byte ${p[3]} " + (if (p[4].startsWith("b")) "bit ${p[4].drop(1)}" else p[4])
+            "u" -> if (p[4].startsWith("b")) "USB botão ${p[3]}.${p[4].drop(1)}" else "USB eixo ${p[3]} ${p[4]}"
             "a" -> MotionEvent.axisToString(p[1].toInt()).removePrefix("AXIS_") + " " + p[2]
             else -> b
         }
@@ -180,10 +235,7 @@ class MainActivity : Activity() {
         if (learning) {
             if (pendingBinding != null) return
             pendingBinding = binding
-            status.text = "Choose a sound for ${label(binding)}"
-            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE); type = "audio/*"
-            }, 1)
+            chooseSound(binding)
             return
         }
         status.text = label(binding)
@@ -204,26 +256,26 @@ class MainActivity : Activity() {
         val uri = data?.data
         if (requestCode == 1 && resultCode == RESULT_OK && b != null && uri != null) {
             try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
-            prefs.edit().putString(b, uri.toString()).apply()
-            loadSound(b, uri)
-            refreshList()
-            status.text = "Saved ${label(b)}. Press another input to assign, or tap Learning to finish."
+            saveBinding(b, uri.toString())
         } else {
-            status.text = "Cancelled. Press another input to assign."
+            pendingBinding = null
+            status.text = "Cancelado."
         }
-        pendingBinding = null
-        readers.values.forEach { it.resetBaseline() }
-        baseline.clear()   // re-read resting positions after returning from the file picker
     }
 
-    private fun loadSound(binding: String, uri: Uri) {
+    private fun loadSound(binding: String, value: String) {
         soundIds.remove(binding)?.let { pool.unload(it) }
         try {
-            contentResolver.openAssetFileDescriptor(uri, "r")?.use { fd ->
-                soundIds[binding] = pool.load(fd, 1)
+            if (value.startsWith("res:")) {
+                val id = resources.getIdentifier(value.removePrefix("res:"), "raw", packageName)
+                if (id != 0) soundIds[binding] = pool.load(this, id, 1)
+            } else {
+                contentResolver.openAssetFileDescriptor(Uri.parse(value), "r")?.use { fd ->
+                    soundIds[binding] = pool.load(fd, 1)
+                }
             }
         } catch (e: Exception) {
-            status.text = "Can't open sound for ${label(binding)}"
+            status.text = "Não foi possível abrir o som de ${label(binding)}"
         }
     }
 
@@ -271,9 +323,9 @@ class MainActivity : Activity() {
                 onRaw = { s -> runOnUiThread { raw.text = "USB: $s" } })
             if (r.start()) {
                 readers[d.deviceName] = r
-                status.text = "USB device connected: ${d.productName ?: d.deviceName}. Keep wheel centered, pedals released."
+                status.text = "Volante USB conectado: ${d.productName ?: d.deviceName}. Deixe o volante centralizado e os pedais soltos."
             } else {
-                status.text = "Couldn't open USB device ${d.productName ?: d.deviceName}"
+                status.text = "Não foi possível abrir ${d.productName ?: d.deviceName}"
             }
         }
     }
