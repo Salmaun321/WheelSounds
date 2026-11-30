@@ -54,6 +54,8 @@ class MainActivity : Activity() {
     private val readers = HashMap<String, UsbHidReader>()
     private val ACTION_PERM = "com.wheelsounds.USB_PERMISSION"
     private lateinit var raw: TextView
+    private lateinit var rawBtn: Button
+    private var forceRaw = false
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             when (i.action) {
@@ -110,7 +112,15 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(0, -2, 1f))
         raw = TextView(this).apply { textSize = 12f; typeface = android.graphics.Typeface.MONOSPACE }
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 24, 0, 0) }
-        root.addView(status); root.addView(row); root.addView(raw)
+        rawBtn = button("USB direto: DESLIGADO") {
+            forceRaw = !forceRaw
+            rawBtn.text = if (forceRaw) "USB direto: LIGADO" else "USB direto: DESLIGADO"
+            if (forceRaw) scanUsb() else {
+                readers.values.forEach { it.stop() }; readers.clear()
+                status.text = "Desconecte e reconecte o volante para voltar ao modo normal."
+            }
+        }
+        root.addView(status); root.addView(row); root.addView(rawBtn); root.addView(raw)
         root.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
         setLearning(false)
@@ -205,6 +215,8 @@ class MainActivity : Activity() {
     }
 
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
+        if (e.action == KeyEvent.ACTION_DOWN)
+            raw.text = "Android: ${KeyEvent.keyCodeToString(e.keyCode)} (dispositivo ${e.deviceId}, externo=${isExternal(e)})"
         // Let the phone's own Back/volume buttons behave normally.
         if (!isExternal(e)) return super.dispatchKeyEvent(e)
         if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) trigger("k:${e.keyCode}")
@@ -215,6 +227,7 @@ class MainActivity : Activity() {
         val joy = e.source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK
         if (!joy || e.action != MotionEvent.ACTION_MOVE) return super.dispatchGenericMotionEvent(e)
         val dev = e.device ?: return true
+        raw.text = "Android: movimento de eixo em ${dev.name}"
         for (range in dev.motionRanges) {
             if (range.source and InputDevice.SOURCE_JOYSTICK == 0) continue
             val axis = range.axis
@@ -310,8 +323,10 @@ class MainActivity : Activity() {
         for (d in usb.deviceList.values) {
             if (readers.containsKey(d.deviceName)) continue
             if (UsbHidReader.findInterruptIn(d) == null) continue
-            val logitech = d.vendorId == 0x046D   // Logitech wheels often show up but send nothing
-            if (!logitech && androidHandles(d)) continue
+            if (!forceRaw && androidHandles(d)) {
+                status.text = "Volante reconhecido pelo Android: ${d.productName ?: d.deviceName}. Aperte um botão."
+                continue
+            }
             if (!usb.hasPermission(d)) {
                 val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
                 val pi = PendingIntent.getBroadcast(this, 0, Intent(ACTION_PERM).setPackage(packageName), flags)
