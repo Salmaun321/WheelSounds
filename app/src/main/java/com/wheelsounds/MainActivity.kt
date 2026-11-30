@@ -325,7 +325,7 @@ class MainActivity : Activity() {
     }
 
     private fun deviceSummary(): String = "Dispositivos de entrada vistos pelo Android:\n" +
-        InputDevice.getDeviceIds().mapNotNull { InputDevice.getDevice(it) }.filter { !it.isVirtual }
+        InputDevice.getDeviceIds().toList().mapNotNull { InputDevice.getDevice(it) }.filter { !it.isVirtual }
             .joinToString("\n") { "• ${it.name} [${it.vendorId.toString(16)}:${it.productId.toString(16)}] fontes=0x${it.sources.toString(16)}" } +
         "\nDispositivos USB: " + usb.deviceList.values.joinToString { "${it.productName} [${it.vendorId.toString(16)}:${it.productId.toString(16)}]" }
 
