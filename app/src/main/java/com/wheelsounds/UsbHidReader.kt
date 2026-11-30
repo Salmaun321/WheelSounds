@@ -27,6 +27,8 @@ class UsbHidReader(
     private var thread: Thread? = null
 
     private val prefix = "u:${device.vendorId}:${device.productId}"
+    private var count = 0
+    private var ifaceId = 0
     private var baseline: ByteArray? = null
     private var last: ByteArray? = null
     private val distinct = HashMap<Int, MutableSet<Int>>()
@@ -37,7 +39,7 @@ class UsbHidReader(
         val (i, ep) = findInterruptIn(device) ?: return false
         val c = manager.openDevice(device) ?: return false
         if (!c.claimInterface(i, true)) { c.close(); return false }
-        conn = c; iface = i; running = true
+        conn = c; iface = i; ifaceId = i.id; running = true
         thread = Thread({ loop(c, ep) }, "usb-hid").apply { isDaemon = true; start() }
         return true
     }
@@ -55,18 +57,22 @@ class UsbHidReader(
     private fun loop(c: UsbDeviceConnection, ep: UsbEndpoint) {
         val buf = ByteArray(maxOf(ep.maxPacketSize, 8))
         while (running) {
-            val n = c.bulkTransfer(ep, buf, buf.size, 200)
-            if (n <= 0) continue
-            process(buf.copyOf(n))
+            val n = c.bulkTransfer(ep, buf, buf.size, 50)
+            if (n > 0) { process(buf.copyOf(n)); continue }
+            // Fallback: poll the report with a HID GET_REPORT control request.
+            val m = c.controlTransfer(0xA1, 0x01, 0x0100, ifaceId, buf, buf.size, 50)
+            if (m > 0) process(buf.copyOf(m))
+            try { Thread.sleep(8) } catch (_: InterruptedException) {}
         }
     }
 
     private fun process(r: ByteArray) {
+        count++
+        onRaw("#$count " + r.joinToString(" ") { "%02X".format(it) })
         val base = baseline
         if (base == null || base.size != r.size) { baseline = r.copyOf(); last = r.copyOf(); return }
         val prev = last ?: r
         if (r.contentEquals(prev)) return
-        onRaw(r.joinToString(" ") { "%02X".format(it) })
 
         for (i in r.indices) {
             val v = r[i].toInt() and 0xFF

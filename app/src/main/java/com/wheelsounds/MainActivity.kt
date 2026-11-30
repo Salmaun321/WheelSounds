@@ -56,6 +56,8 @@ class MainActivity : Activity() {
     private lateinit var raw: TextView
     private lateinit var rawBtn: Button
     private var forceRaw = false
+    private var lastRaw = 0L
+    private lateinit var devs: TextView
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             when (i.action) {
@@ -110,6 +112,7 @@ class MainActivity : Activity() {
             AlertDialog.Builder(this).setMessage("Apagar todos os comandos memorizados?")
                 .setPositiveButton("Apagar") { _, _ -> clearAll() }.setNegativeButton("Cancelar", null).show()
         }, LinearLayout.LayoutParams(0, -2, 1f))
+        devs = TextView(this).apply { textSize = 12f; typeface = android.graphics.Typeface.MONOSPACE }
         raw = TextView(this).apply { textSize = 12f; typeface = android.graphics.Typeface.MONOSPACE }
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 24, 0, 0) }
         rawBtn = button("USB direto: DESLIGADO") {
@@ -120,7 +123,7 @@ class MainActivity : Activity() {
                 status.text = "Desconecte e reconecte o volante para voltar ao modo normal."
             }
         }
-        root.addView(status); root.addView(row); root.addView(rawBtn); root.addView(raw)
+        root.addView(status); root.addView(row); root.addView(rawBtn); root.addView(raw); root.addView(devs)
         root.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
         setLearning(false)
@@ -224,6 +227,8 @@ class MainActivity : Activity() {
     }
 
     override fun dispatchGenericMotionEvent(e: MotionEvent): Boolean {
+        if (e.source and (InputDevice.SOURCE_MOUSE or InputDevice.SOURCE_TOUCHSCREEN) == 0)
+            raw.text = "Android: evento de movimento (fonte=0x${e.source.toString(16)})"
         val joy = e.source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK
         if (!joy || e.action != MotionEvent.ACTION_MOVE) return super.dispatchGenericMotionEvent(e)
         val dev = e.device ?: return true
@@ -319,7 +324,15 @@ class MainActivity : Activity() {
              i.sources and InputDevice.SOURCE_KEYBOARD == InputDevice.SOURCE_KEYBOARD)
     }
 
+    private fun deviceSummary(): String = "Dispositivos de entrada vistos pelo Android:\n" +
+        InputDevice.getDeviceIds().mapNotNull { InputDevice.getDevice(it) }.filter { !it.isVirtual }
+            .joinToString("\n") { "• ${it.name} [${it.vendorId.toString(16)}:${it.productId.toString(16)}] fontes=0x${it.sources.toString(16)}" } +
+        "\nDispositivos USB: " + usb.deviceList.values.joinToString { "${it.productName} [${it.vendorId.toString(16)}:${it.productId.toString(16)}]" }
+
+    override fun onResume() { super.onResume(); scanUsb() }
+
     private fun scanUsb() {
+        devs.text = deviceSummary()
         for (d in usb.deviceList.values) {
             if (readers.containsKey(d.deviceName)) continue
             if (UsbHidReader.findInterruptIn(d) == null) continue
@@ -335,7 +348,10 @@ class MainActivity : Activity() {
             }
             val r = UsbHidReader(usb, d,
                 onTrigger = { b -> runOnUiThread { trigger(b) } },
-                onRaw = { s -> runOnUiThread { raw.text = "USB: $s" } })
+                onRaw = { s ->
+                    val now = System.currentTimeMillis()
+                    if (now - lastRaw > 150) { lastRaw = now; runOnUiThread { raw.text = "USB: $s" } }
+                })
             if (r.start()) {
                 readers[d.deviceName] = r
                 status.text = "Volante USB conectado: ${d.productName ?: d.deviceName}. Deixe o volante centralizado e os pedais soltos."
