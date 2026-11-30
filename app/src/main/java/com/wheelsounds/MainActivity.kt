@@ -1,6 +1,12 @@
 package com.wheelsounds
 
 import android.app.Activity
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
 import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioManager
@@ -42,6 +48,20 @@ class MainActivity : Activity() {
     private val TRIGGER = 0.6f   // movement from rest needed to fire
     private val REARM = 0.3f     // must return this close to rest before firing again
 
+    // Direct USB reading for devices Android has no driver for
+    private val usb by lazy { getSystemService(USB_SERVICE) as UsbManager }
+    private val readers = HashMap<String, UsbHidReader>()
+    private val ACTION_PERM = "com.wheelsounds.USB_PERMISSION"
+    private lateinit var raw: TextView
+    private val usbReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            when (i.action) {
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> usbDevice(i)?.let { readers.remove(it.deviceName)?.stop() }
+                else -> scanUsb()
+            }
+        }
+    }
+
     private lateinit var status: TextView
     private lateinit var learnBtn: Button
     private lateinit var list: TextView
@@ -56,6 +76,12 @@ class MainActivity : Activity() {
         tone = try { ToneGenerator(AudioManager.STREAM_MUSIC, 80) } catch (e: Exception) { null }
         volumeControlStream = AudioManager.STREAM_MUSIC
         buildUi()
+        val f = IntentFilter(ACTION_PERM).apply {
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED); addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(usbReceiver, f, RECEIVER_NOT_EXPORTED)
+        else registerReceiver(usbReceiver, f)
+        scanUsb()
         prefs.all.forEach { (k, v) -> loadSound(k, Uri.parse(v as String)) }
         refreshList()
     }
@@ -70,8 +96,9 @@ class MainActivity : Activity() {
         row.addView(learnBtn, LinearLayout.LayoutParams(0, -2, 1f))
         row.addView(button("Stop all") { stopAll() }, LinearLayout.LayoutParams(0, -2, 1f))
         row.addView(button("Clear all") { clearAll() }, LinearLayout.LayoutParams(0, -2, 1f))
+        raw = TextView(this).apply { textSize = 12f; typeface = android.graphics.Typeface.MONOSPACE }
         list = TextView(this).apply { textSize = 15f; setPadding(0, 24, 0, 0) }
-        root.addView(status); root.addView(row)
+        root.addView(status); root.addView(row); root.addView(raw)
         root.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
         setLearning(false)
@@ -102,6 +129,7 @@ class MainActivity : Activity() {
         val p = b.split(":")
         return when (p[0]) {
             "k" -> KeyEvent.keyCodeToString(p[1].toInt()).removePrefix("KEYCODE_")
+            "u" -> "USB byte ${p[3]} " + (if (p[4].startsWith("b")) "bit ${p[4].drop(1)}" else p[4])
             "a" -> MotionEvent.axisToString(p[1].toInt()).removePrefix("AXIS_") + " " + p[2]
             else -> b
         }
@@ -184,6 +212,7 @@ class MainActivity : Activity() {
             status.text = "Cancelled. Press another input to assign."
         }
         pendingBinding = null
+        readers.values.forEach { it.resetBaseline() }
         baseline.clear()   // re-read resting positions after returning from the file picker
     }
 
@@ -207,5 +236,50 @@ class MainActivity : Activity() {
         refreshList()
     }
 
-    override fun onDestroy() { pool.release(); tone?.release(); super.onDestroy() }
+    // ---------------- Direct USB ----------------
+
+    @Suppress("DEPRECATION")
+    private fun usbDevice(i: Intent): UsbDevice? =
+        if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+        else i.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); scanUsb() }
+
+    /** True if Android already turned this USB device into a working gamepad/joystick. */
+    private fun androidHandles(d: UsbDevice): Boolean = InputDevice.getDeviceIds().any { id ->
+        val i = InputDevice.getDevice(id) ?: return@any false
+        i.vendorId == d.vendorId && i.productId == d.productId &&
+            (i.sources and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK ||
+             i.sources and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD ||
+             i.sources and InputDevice.SOURCE_KEYBOARD == InputDevice.SOURCE_KEYBOARD)
+    }
+
+    private fun scanUsb() {
+        for (d in usb.deviceList.values) {
+            if (readers.containsKey(d.deviceName)) continue
+            if (UsbHidReader.findInterruptIn(d) == null) continue
+            val logitech = d.vendorId == 0x046D   // Logitech wheels often show up but send nothing
+            if (!logitech && androidHandles(d)) continue
+            if (!usb.hasPermission(d)) {
+                val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+                val pi = PendingIntent.getBroadcast(this, 0, Intent(ACTION_PERM).setPackage(packageName), flags)
+                usb.requestPermission(d, pi)
+                continue
+            }
+            val r = UsbHidReader(usb, d,
+                onTrigger = { b -> runOnUiThread { trigger(b) } },
+                onRaw = { s -> runOnUiThread { raw.text = "USB: $s" } })
+            if (r.start()) {
+                readers[d.deviceName] = r
+                status.text = "USB device connected: ${d.productName ?: d.deviceName}. Keep wheel centered, pedals released."
+            } else {
+                status.text = "Couldn't open USB device ${d.productName ?: d.deviceName}"
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        try { unregisterReceiver(usbReceiver) } catch (_: Exception) {}
+        readers.values.forEach { it.stop() }
+        pool.release(); tone?.release(); super.onDestroy() }
 }
